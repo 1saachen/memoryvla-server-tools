@@ -9,7 +9,7 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 from PIL import Image
 from demo_reset import reset_demo
-from layout import restrict_to_center
+from layout import check_shared_start, restrict_to_center
 from pyrep.objects.dummy import Dummy
 from pyrep.objects.object import Object
 from rlbench.action_modes.action_mode import MoveArmThenGripper
@@ -201,14 +201,6 @@ def collect_episode(env_task, variation, stride):
         layout=layout,
         layout_scale=np.asarray(task.layout_scale),
     )
-
-
-def check_shared_start(record, reference, order):
-    if not np.allclose(record["layout"], reference["layout"], atol=1e-4, rtol=0):
-        raise RuntimeError(f"Order {order}: planner reset produced a different button layout")
-    if (not np.allclose(record["arm_joints"][0], reference["arm_joints"][0], atol=0.005, rtol=0)
-            or not np.array_equal(record["gripper_closed"][0], reference["gripper_closed"][0])):
-        raise RuntimeError(f"Order {order}: initial robot configuration differs")
 
 
 def collect_shared_layout(env_task, orders, stride, seed, reference=None):

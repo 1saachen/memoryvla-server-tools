@@ -1,4 +1,14 @@
-"""Center the pinned RLBench sampler's single button spawn region."""
+"""Place button layouts and validate shared demonstration starts."""
+
+import numpy as np
+
+
+def check_shared_start(record, reference, order):
+    if not np.allclose(record["layout"], reference["layout"], atol=1e-4, rtol=0):
+        raise RuntimeError(f"Order {order}: planner reset produced a different button layout")
+    if (not np.allclose(record["arm_joints"][0], reference["arm_joints"][0], atol=0.005, rtol=0)
+            or not np.array_equal(record["gripper_closed"][0], reference["gripper_closed"][0])):
+        raise RuntimeError(f"Order {order}: initial robot configuration differs")
 
 
 def restrict_to_center(boundary, scale):
