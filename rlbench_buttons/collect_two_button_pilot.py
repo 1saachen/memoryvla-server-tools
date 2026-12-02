@@ -101,6 +101,9 @@ def main():
     parser.add_argument("output", type=Path, help="New directory for two-button NPZs")
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--layouts", type=int, default=5)
+    parser.add_argument("--allow-skips", action="store_true",
+                        help="Keep complete six-order groups when a layout cannot be replayed")
+    parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     if args.start < 0 or args.layouts < 1:
         parser.error("Require a nonnegative start and a positive layout count")
@@ -111,18 +114,26 @@ def main():
     for source in sources:
         if not source.is_file():
             raise FileNotFoundError(source)
-    args.output.mkdir(parents=True, exist_ok=False)
+    args.output.mkdir(parents=True, exist_ok=args.resume)
     env = make_environment(224)
     env.launch()
     failures = []
+    completed = 0
     try:
         env_task = env.get_task(PushButtons)
         for index, source in enumerate(sources, start=args.start):
+            outputs = [args.output / f"pair{order}_episode{index:05}.npz"
+                       for order in range(len(ORDERS))]
+            if all(path.is_file() for path in outputs):
+                completed += 1
+                print(f"VERIFIED layout={index} pairs={len(outputs)} (existing)", flush=True)
+                continue
             with np.load(source, allow_pickle=False) as saved:
                 reference = {k: saved[k] for k in ("layout", "layout_scale", "pose", "arm_joints", "gripper_closed")}
                 rgb = saved["image"][0].astype(np.int16)
                 seed = int(saved["seed"])
             group = []
+            failed_orders = []
             for order, expected in enumerate(ORDERS):
                 for attempt in range(1, 3):
                     try:
@@ -133,17 +144,24 @@ def main():
                         group.append((order, row))
                         break
                 else:
-                    failures.append((index, expected[:2]))
+                    failed_orders.append(expected[:2])
             if len(group) == len(ORDERS):
                 for order, row in group:
-                    name = f"pair{order}_episode{index:05}.npz"
-                    save_episode(args.output / name, row, seed, (seed, 1, 224), False)
+                    if not outputs[order].exists():
+                        save_episode(outputs[order], row, seed, (seed, 1, 224), False)
                 print(f"VERIFIED layout={index} seed={seed} pairs={len(group)}", flush=True)
+                completed += 1
+            else:
+                failures.append((index, failed_orders))
+                print(f"SKIPPED layout={index} seed={seed} failed_pairs={failed_orders}", flush=True)
     finally:
         env.shutdown()
-    if failures:
+    if failures and not args.allow_skips:
         raise RuntimeError(f"Some shared layouts did not yield all six pairs: {failures}")
-    print(f"PASS: {args.layouts} layouts, {len(ORDERS) * args.layouts} verified demonstrations", flush=True)
+    if failures:
+        print(f"DONE: {completed}/{args.layouts} layouts, {len(ORDERS) * completed} verified demonstrations", flush=True)
+    else:
+        print(f"PASS: {completed} layouts, {len(ORDERS) * completed} verified demonstrations", flush=True)
 
 
 if __name__ == "__main__":
