@@ -12,10 +12,10 @@ import numpy as np
 
 if __package__:
     from .collect_two_button_pilot import validate_press_sequence
-    from .instructions import COLORS
+    from .instructions import COLORS, press_and_lift_instruction
 else:
     from collect_two_button_pilot import validate_press_sequence
-    from instructions import COLORS
+    from instructions import COLORS, press_and_lift_instruction
 
 
 PAIRS = tuple(permutations(range(3), 2))
@@ -41,14 +41,15 @@ def select_singles(groups, two_frames):
     return [entry for entries in colors for entry in entries[:best_count]]
 
 
-def inventory(single_dir, two_dir, expected_layouts):
+def inventory(single_dir, two_dir, expected_layouts, *, press_and_lift=False):
     singles = defaultdict(list)
-    for path in sorted(single_dir.glob("*.npz")):
-        with np.load(path, allow_pickle=False) as demo:
-            order = tuple(demo["order"])
-            if len(order) != 1 or order[0] not in range(3):
-                raise ValueError(f"{path}: invalid single-button order {order}")
-            singles[order[0]].append((path, len(demo["action"])))
+    if not press_and_lift:
+        for path in sorted(single_dir.glob("*.npz")):
+            with np.load(path, allow_pickle=False) as demo:
+                order = tuple(demo["order"])
+                if len(order) != 1 or order[0] not in range(3):
+                    raise ValueError(f"{path}: invalid single-button order {order}")
+                singles[order[0]].append((path, len(demo["action"])))
 
     groups = defaultdict(dict)
     for path in sorted(two_dir.glob("*/*.npz")):
@@ -60,7 +61,7 @@ def inventory(single_dir, two_dir, expected_layouts):
             raise ValueError(f"Unexpected or duplicate episode {path}")
         groups[index][pair] = path
 
-    twos = []
+    twos, lift_prefixes = [], []
     seeds = set()
     used_layouts = []
     for index, group in sorted(groups.items()):
@@ -79,15 +80,19 @@ def inventory(single_dir, two_dir, expected_layouts):
                     raise ValueError(f"{path}: incorrect saved order")
                 if seed != seed_ref or not np.allclose(layout, layout_ref, atol=1e-4, rtol=0):
                     raise ValueError(f"{path}: scene differs from the original single-button layout")
-                twos.append((path, len(demo["action"])))
+                size = len(demo["action"])
+                twos.append((path, size))
+                # The two orders with this first color each provide a prefix. Alternate by layout.
+                if press_and_lift and pair % 2 == index % 2:
+                    lift_prefixes.append((path, size, int(demo["home_indices"][1])))
         used_layouts.append(index)
     if not twos:
         raise ValueError("No complete two-button layouts")
-    selected = select_singles(singles, sum(n for _, n in twos))
+    selected = lift_prefixes if press_and_lift else select_singles(singles, sum(n for _, n in twos))
     return selected, twos, sorted(set(range(expected_layouts)) - set(used_layouts))
 
 
-def encode_episode(builder, path, kind, expected_actions):
+def encode_episode(builder, path, kind, expected_actions, *, press_and_lift=False, lift_prefix=False):
     with np.load(path, allow_pickle=False) as d:
         action, image, pose, closed, opening = (
             d[k] for k in ("action", "image", "pose", "gripper_closed", "gripper_open_fraction")
@@ -118,6 +123,14 @@ def encode_episode(builder, path, kind, expected_actions):
             first, home, second = validate_press_sequence(order, events.tolist(), {1: ticks[press_home]}, ticks)
             if not np.array_equal(d["press_indices"], [first, second]) or home != press_home:
                 raise ValueError(f"{path}: mismatched press or return-home index")
+        if lift_prefix:
+            if kind != 2 or not press_and_lift or press_home < 16:
+                raise ValueError(f"{path}: invalid source for a press-and-lift prefix")
+            kind, order = 1, order[:1]
+            action = action[:press_home]
+            image, pose, closed = (frames[:press_home + 1] for frames in (image, pose, closed))
+        if press_and_lift:
+            instruction = press_and_lift_instruction(order)
         key = f"buttons{kind}_{path.stem}"
         return key, builder._encode(key, image, pose, closed, action, instruction)
 
@@ -128,22 +141,35 @@ def main():
     parser.add_argument("two_dir", type=Path)
     parser.add_argument("data_root", type=Path)
     parser.add_argument("--layouts", type=int, required=True)
+    parser.add_argument("--press-and-lift", action="store_true",
+                        help="Use one press-and-return prefix per first color and layout, with explicit lift prompts")
     args = parser.parse_args()
-    singles, twos, skipped = inventory(args.single_dir, args.two_dir, args.layouts)
+    singles, twos, skipped = inventory(args.single_dir, args.two_dir, args.layouts,
+                                       press_and_lift=args.press_and_lift)
+    if args.press_and_lift and skipped:
+        raise ValueError(f"Missing complete double-button demonstrations for layouts: {skipped}")
     count = len(singles) + len(twos)
-    single_frames, two_frames = (sum(n for _, n in rows) for rows in (singles, twos))
+    single_frames = sum(row[-1] for row in singles)
+    two_frames = sum(n for _, n in twos)
     report = dict(single_episodes=len(singles), two_episodes=len(twos), used_layouts=len(twos) // 6,
                   skipped_layout_indices=skipped, single_action_frames=single_frames, two_action_frames=two_frames,
                   single_action_fraction=single_frames / (single_frames + two_frames))
+    if args.press_and_lift:
+        report["press_and_lift"] = True
     print("EXPORTING", json.dumps(report), flush=True)
 
     import tensorflow_datasets as tfds
     from export_rlds import CustomFinetuning
 
     def generate():
-        for kind, rows in ((1, singles), (2, twos)):
-            for path, n in rows:
-                yield encode_episode(builder, path, kind, n)
+        if args.press_and_lift:
+            for path, n, _ in singles:
+                yield encode_episode(builder, path, 2, n, press_and_lift=True, lift_prefix=True)
+        else:
+            for path, n in singles:
+                yield encode_episode(builder, path, 1, n)
+        for path, n in twos:
+            yield encode_episode(builder, path, 2, n, press_and_lift=args.press_and_lift)
 
     builder = CustomFinetuning(source=args.single_dir, image_size=224, data_dir=str(args.data_root),
                                episode_generator=generate)
