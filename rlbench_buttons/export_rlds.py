@@ -17,7 +17,7 @@ class CustomFinetuning(tfds.core.GeneratorBasedBuilder):
 
     def __init__(self, *, source, image_size, instruction_style="saved",
                  single_button_prefixes=False, shared_single_button_source=None,
-                 shared_train_layouts=16, episode_generator=None, **kwargs):
+                 shared_train_layouts=16, episode_generator=None, include_return_indices=False, **kwargs):
         self.source = source
         self.image_size = image_size
         self.instruction_style = instruction_style
@@ -25,12 +25,16 @@ class CustomFinetuning(tfds.core.GeneratorBasedBuilder):
         self.shared_single_button_source = shared_single_button_source
         self.shared_train_layouts = shared_train_layouts
         self.episode_generator = episode_generator
+        self.include_return_indices = include_return_indices
         if shared_train_layouts < 1:
             raise ValueError("shared_train_layouts must be positive")
         super().__init__(**kwargs)
 
     def _info(self):
         tensor = tfds.features.Tensor
+        metadata = {"episode_id": tfds.features.Text()}
+        if self.include_return_indices:
+            metadata["return_indices"] = tensor(shape=(None,), dtype=np.int32)
         return tfds.core.DatasetInfo(builder=self, features=tfds.features.FeaturesDict({
             "steps": tfds.features.Dataset({
                 "observation": {
@@ -46,7 +50,7 @@ class CustomFinetuning(tfds.core.GeneratorBasedBuilder):
                 "is_last": tfds.features.Scalar(dtype=np.bool_),
                 "is_terminal": tfds.features.Scalar(dtype=np.bool_),
             }),
-            "episode_metadata": {"episode_id": tfds.features.Text()},
+            "episode_metadata": metadata,
         }))
 
     def _split_generators(self, dl_manager):

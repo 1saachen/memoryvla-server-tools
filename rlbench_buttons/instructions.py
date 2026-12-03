@@ -13,4 +13,5 @@ def press_and_return_instruction(order):
     if len(order) == 1:
         return f"Press the {first} button, then return to the starting position."
     second = COLORS[order[1]]
-    return f"Press the {first} button, return to the starting position, then press the {second} button."
+    return (f"Press the {first} button and return to the starting position. "
+            f"Then press the {second} button and return to the starting position again.")

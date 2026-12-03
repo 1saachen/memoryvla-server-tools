@@ -28,3 +28,12 @@ class TwoButtonPilotTest(unittest.TestCase):
                 validate_press_sequence((0, 2), [(23, 0), (59, 2)], home, ticks)
         with self.assertRaisesRegex(ValueError, "terminal"):
             validate_press_sequence((0, 2), [(23, 0), (57, 2)], {1: 38}, ticks)
+
+    def test_two_returns_require_a_distinct_final_return_at_episode_end(self):
+        ticks = list(range(0, 81, 2))
+        events = [(23, 0), (59, 2)]
+        self.assertEqual(validate_press_sequence((0, 2), events, {1: 38, 2: 80}, ticks, final_return=True),
+                         (12, 19, 30))
+        for homes in ({1: 38}, {1: 38, 2: 59}, {1: 38, 2: 78}):
+            with self.subTest(homes=homes), self.assertRaisesRegex(ValueError, "final return"):
+                validate_press_sequence((0, 2), events, homes, ticks, final_return=True)

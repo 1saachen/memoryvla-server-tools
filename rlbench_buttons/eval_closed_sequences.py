@@ -31,6 +31,10 @@ def returned_after_first(events, home_tick):
                 and (len(events) == 1 or home_tick < events[1][0]))
 
 
+def returned_after_second(events, home_tick):
+    return bool(len(events) == 2 and home_tick is not None and events[1][0] < home_tick)
+
+
 def summarize_cases(rows, two_button):
     count = len(rows)
     first = sum(row["first_correct"] for row in rows)
@@ -44,6 +48,9 @@ def summarize_cases(rows, two_button):
         result.update(press_sequence_correct=press_complete,
                       return_after_correct_first=sum(row["first_correct"] and row["return_after_first"] for row in rows))
     if two_button:
+        if return_mode:
+            result["return_after_correct_second"] = sum(
+                row["press_sequence_correct"] and row["return_after_second"] for row in rows)
         by_layout = defaultdict(list)
         for row in rows:
             by_layout[(row["layout_seed"], row["target"][0])].append(row)
@@ -111,7 +118,7 @@ def evaluate(args):
             raise FileNotFoundError(path)
     args.output.mkdir(parents=True, exist_ok=False)
     rows = defaultdict(list)
-    limits = dict(single=300 if args.press_and_return else 180, two=400)
+    limits = dict(single=300, two=500) if args.press_and_return else dict(single=180, two=400)
     with open_worker(args) as policy, (args.output / "episodes.jsonl").open("x", encoding="utf-8") as stream:
         env = make_environment(224)
         env.launch()
@@ -164,11 +171,14 @@ def evaluate(args):
                             end_reason = "wrong_press"
                             break
                         if len(events) == len(target):
-                            if not args.press_and_return or returned_after_first(events, task.home_ticks.get(1)):
-                                end_reason = "success"
-                                break
-                            if kind == "two":
+                            first_return = returned_after_first(events, task.home_ticks.get(1))
+                            if args.press_and_return and kind == "two" and not first_return:
                                 end_reason = "return_missing"
+                                break
+                            final_return = (first_return if kind == "single"
+                                            else returned_after_second(events, task.home_ticks.get(2)))
+                            if not args.press_and_return or (final_return and task._at_home):
+                                end_reason = "success"
                                 break
                         if done:
                             end_reason = "environment_terminated"
@@ -184,7 +194,10 @@ def evaluate(args):
                                error=error, initial_rgb_mae=rgb_gap, initial_xyz_gap_mm=xyz_gap,
                                initial_open_fraction=gripper_open_fraction)
                     if args.press_and_return:
-                        row.update(return_after_first=returned, press_sequence_correct=complete)
+                        final_home = task.home_ticks.get(2)
+                        row.update(return_after_first=returned, press_sequence_correct=complete,
+                                   home_after_second_tick=final_home,
+                                   return_after_second=returned_after_second(task.events, final_home))
                     print(json.dumps(row), file=stream, flush=True)
                     print(f"{kind} {path.stem} {target}: {end_reason}, first_correct={first}", flush=True)
                     rows[kind].append(row)
@@ -197,7 +210,7 @@ def evaluate(args):
                   press_threshold_mm=3.0, single=summarize_cases(rows["single"], False),
                   two=summarize_cases(rows["two"], True))
     if args.press_and_return:
-        report["press_and_return"] = True
+        report.update(press_and_return=True, returns_per_button=True)
     temporary = args.output / "summary.json.tmp"
     temporary.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     temporary.replace(args.output / "summary.json")
@@ -210,7 +223,7 @@ def main():
         parser.add_argument(f"--{key}", required=True, type=Path)
     parser.add_argument("--model-gpu", required=True)
     parser.add_argument("--press-and-return", action="store_true",
-                        help="Use return prompts and require a return to the starting pose after the first press")
+                        help="Require a return to the starting pose after every press")
     evaluate(parser.parse_args())
 
 

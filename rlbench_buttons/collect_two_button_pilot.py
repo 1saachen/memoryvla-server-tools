@@ -7,25 +7,36 @@ import argparse
 from bisect import bisect_left
 from pathlib import Path
 
+if __package__:
+    from .instructions import press_and_return_instruction
+else:
+    from instructions import press_and_return_instruction
 
-def validate_press_sequence(order, events, home_ticks, ticks):
+
+def validate_press_sequence(order, events, home_ticks, ticks, *, final_return=False):
     if len(events) != 2 or tuple(color for _, color in events) != order or events[0][0] >= events[1][0]:
         raise ValueError(f"Expected ordered, distinct presses {order}, found {events}")
     first_tick, second_tick = (tick for tick, _ in events)
     home_tick = home_ticks.get(1)
     if home_tick is None or not first_tick < home_tick < second_tick:
         raise ValueError(f"Expected a return home between presses, found {home_ticks}")
-    if not ticks[0] < first_tick or not ticks[-2] < second_tick <= ticks[-1]:
+    if final_return:
+        final_tick = home_ticks.get(2)
+        if final_tick != ticks[-1] or second_tick > ticks[-2]:
+            raise ValueError(f"Expected a distinct final return after the second press, found {home_ticks}")
+    elif not ticks[-2] < second_tick <= ticks[-1]:
         raise ValueError(f"Missing initial frame or second press outside the terminal action: {events}")
+    if not ticks[0] < first_tick:
+        raise ValueError(f"Missing initial frame before the first press: {events}")
     first, home, second = (bisect_left(ticks, tick) for tick in (first_tick, home_tick, second_tick))
     if not first < home < second:
         raise ValueError("Expected separate recorded frames for first press, home and second press")
     return first, home, second
 
 
-def record_episode(env_task, order, seed, reference, rgb_reference):
+def record_episode(env_task, order, seed, reference, rgb_reference, *, press_and_return=False):
     import numpy as np
-    from collect import (COLORS, ORDERS, PRESS, apply_delta, button_positions,
+    from collect import (COLORS, ORDERS, PRESS, RELEASE, apply_delta, button_positions,
                          check_shared_start, delta_to)
     from collect_closed import MAX_OPEN_FRACTION, opening, preclose
     from demo_reset import reset_demo
@@ -65,24 +76,38 @@ def record_episode(env_task, order, seed, reference, rgb_reference):
         obs, _, done = apply_delta(env_task, action)
         actions.append(action)
         record(obs)
-        if len(task.events) >= 2 or done:
+        if done or len(task.events) > 2:
             break
+        if len(task.events) == 2:
+            if not press_and_return:
+                break
+            # Finish safely inside the 12 mm simulator tolerance.
+            if task._at_home and np.linalg.norm(poses[-1][:3] - poses[0][:3]) <= 0.005:
+                break
     if len(actions) < 16 or any(b <= a for a, b in zip(ticks, ticks[1:])):
         raise RuntimeError(f"Invalid replay length or timestamps: {len(actions)} actions")
     try:
-        first, home, second = validate_press_sequence(expected[:2], task.events, task.home_ticks, ticks)
+        home_ticks = dict(task.home_ticks)
+        if press_and_return and task._at_home and np.linalg.norm(poses[-1][:3] - poses[0][:3]) <= 0.005:
+            home_ticks[2] = ticks[-1]
+        first, home, second = validate_press_sequence(expected[:2], task.events, home_ticks, ticks,
+                                                      final_return=press_and_return)
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
     displacement = task.displacement()
-    if displacement[expected[1]] < PRESS:
+    if press_and_return and (not task._at_home or np.any(displacement > RELEASE)):
+        raise RuntimeError("The arm has not returned with both buttons released")
+    if not press_and_return and displacement[expected[1]] < PRESS:
         raise RuntimeError("The second button is not down in the terminal observation")
     a, b = (COLORS[i] for i in expected[:2])
     result = dict(
         image=np.stack(images), pose=np.stack(poses), arm_joints=np.stack(joints),
         gripper_open_fraction=np.asarray(openings, np.float32), gripper_closed=np.asarray(closed, np.float32),
         action=np.asarray(actions, np.float32), sim_ticks=np.asarray(ticks), press_events=np.asarray(task.events),
-        press_indices=np.asarray([first, second]), home_indices=np.asarray([0, home]),
-        instruction=np.asarray(f"Press the {a} button, then the {b} button."),
+        press_indices=np.asarray([first, second]),
+        home_indices=np.asarray([0, home, len(actions)] if press_and_return else [0, home]),
+        instruction=np.asarray(press_and_return_instruction(expected[:2]) if press_and_return
+                               else f"Press the {a} button, then the {b} button."),
         order=np.asarray(expected[:2]), layout=layout, layout_scale=reference["layout_scale"],
         shared_layout=np.asarray(True), terminal_displacement_mm=1000 * displacement,
         initial_rgb_mae=rgb_error, initial_xyz_gap_mm=xyz_error,
@@ -104,6 +129,7 @@ def main():
     parser.add_argument("--allow-skips", action="store_true",
                         help="Keep complete six-order groups when a layout cannot be replayed")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--press-and-return", action="store_true", help="Record a return after both presses")
     args = parser.parse_args()
     if args.start < 0 or args.layouts < 1:
         parser.error("Require a nonnegative start and a positive layout count")
@@ -124,6 +150,11 @@ def main():
         for index, source in enumerate(sources, start=args.start):
             outputs = [args.output / f"pair{order}_episode{index:05}.npz"
                        for order in range(len(ORDERS))]
+            for path in outputs:
+                if path.is_file():
+                    with np.load(path, allow_pickle=False) as saved:
+                        if (len(saved["home_indices"]) == 3) != args.press_and_return:
+                            raise ValueError(f"{path}: existing demonstration uses a different return mode")
             if all(path.is_file() for path in outputs):
                 completed += 1
                 print(f"VERIFIED layout={index} pairs={len(outputs)} (existing)", flush=True)
@@ -137,7 +168,8 @@ def main():
             for order, expected in enumerate(ORDERS):
                 for attempt in range(1, 3):
                     try:
-                        row = record_episode(env_task, order, seed, reference, rgb)
+                        row = record_episode(env_task, order, seed, reference, rgb,
+                                             press_and_return=args.press_and_return)
                     except ERRORS as exc:
                         print(f"Layout {index} seed={seed} pair={expected[:2]} attempt={attempt}: {exc}", flush=True)
                     else:

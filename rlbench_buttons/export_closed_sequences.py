@@ -26,7 +26,7 @@ RETURN_ROTATION_TOLERANCE = 0.08
 
 
 def return_frame(path, pose, first, home, second):
-    if not 0 < first < home < second < len(pose):
+    if not 0 < first < home < second <= len(pose):
         raise ValueError(f"{path}: invalid press and return frame indices")
     # The recorded home marker is the first crossing of the simulator tolerance.
     # Take the closest observation on the same return, before the second press.
@@ -105,8 +105,13 @@ def inventory(single_dir, two_dir, expected_layouts, *, press_and_return=False):
                 twos.append((path, size))
                 # The two orders with this first color each provide a prefix. Alternate by layout.
                 if press_and_return:
+                    homes = demo["home_indices"]
+                    if tuple(homes.shape) != (3,) or homes[-1] != size:
+                        raise ValueError(f"{path}: missing return after the second press")
                     first, second = map(int, demo["press_indices"])
-                    stop = return_frame(path, demo["pose"], first, int(demo["home_indices"][1]), second)
+                    pose = demo["pose"]
+                    stop = return_frame(path, pose, first, int(homes[1]), second)
+                    return_frame(path, pose, second, size, size + 1)
                     if pair % 2 == index % 2:
                         return_prefixes.append((path, size, stop))
         used_layouts.append(index)
@@ -132,34 +137,51 @@ def encode_episode(builder, path, kind, expected_actions, *, press_and_return=Fa
                 or opening.shape != (size + 1,) or not np.isfinite(opening).all()
                 or np.any(opening > 0.1) or np.any(action[:, 6] != 0)):
             raise ValueError(f"{path}: invalid closed-gripper frames or actions")
+        displacement = d["terminal_displacement_mm"]
         if (events.shape != (kind, 2) or tuple(events[:, 1]) != order
                 or ticks.shape != (size + 1,) or np.any(np.diff(ticks) <= 0)
-                or not ticks[0] < events[0, 0] or not ticks[-2] < events[-1, 0] <= ticks[-1]
-                or not d["terminal_displacement_mm"][order[-1]] >= 3.0):
+                or not ticks[0] < events[0, 0]):
             raise ValueError(f"{path}: incorrect press events or terminal action")
         names = [f"the {COLORS[color]} button" for color in order]
-        if instruction != "Press " + ", then ".join(names) + ".":
+        expected_instruction = (press_and_return_instruction(order) if press_and_return
+                                else "Press " + ", then ".join(names) + ".")
+        if instruction != expected_instruction:
             raise ValueError(f"{path}: instruction does not match recorded press sequence")
+        if press_and_return:
+            homes = d["home_indices"]
+            if kind != 2 or homes.shape != (3,) or homes[-1] != size or not np.all(displacement <= 1.0):
+                raise ValueError(f"{path}: expected both buttons released at the final return")
+        elif not ticks[-2] < events[-1, 0] <= ticks[-1] or not displacement[order[-1]] >= 3.0:
+            raise ValueError(f"{path}: incorrect terminal press")
         if kind == 2:
             press_home = int(d["home_indices"][1])
             if not 0 < press_home < size:
                 raise ValueError(f"{path}: invalid return-home frame")
-            first, home, second = validate_press_sequence(order, events.tolist(), {1: ticks[press_home]}, ticks)
+            home_ticks = {1: ticks[press_home]}
+            if press_and_return:
+                home_ticks[2] = ticks[-1]
+            first, home, second = validate_press_sequence(order, events.tolist(), home_ticks, ticks,
+                                                          final_return=press_and_return)
             if not np.array_equal(d["press_indices"], [first, second]) or home != press_home:
                 raise ValueError(f"{path}: mismatched press or return-home index")
-        if return_prefix:
-            if kind != 2 or not press_and_return:
-                raise ValueError(f"{path}: invalid source for a press-and-return prefix")
+        if press_and_return:
             stop = return_frame(path, pose, first, home, second)
             if stop < 16:
                 raise ValueError(f"{path}: press-and-return prefix is shorter than the action window")
+            return_frame(path, pose, second, size, size + 1)
+        if return_prefix:
+            if not press_and_return:
+                raise ValueError(f"{path}: invalid source for a press-and-return prefix")
             kind, order = 1, order[:1]
             action = action[:stop]
             image, pose, closed = (frames[:stop + 1] for frames in (image, pose, closed))
-        if press_and_return:
             instruction = press_and_return_instruction(order)
         key = f"buttons{kind}_{path.stem}"
-        return key, builder._encode(key, image, pose, closed, action, instruction)
+        episode = builder._encode(key, image, pose, closed, action, instruction)
+        if press_and_return:
+            episode["episode_metadata"]["return_indices"] = np.asarray([stop] if return_prefix else [stop, size],
+                                                                       dtype=np.int32)
+        return key, episode
 
 
 def main():
@@ -182,7 +204,7 @@ def main():
                   skipped_layout_indices=skipped, single_action_frames=single_frames, two_action_frames=two_frames,
                   single_action_fraction=single_frames / (single_frames + two_frames))
     if args.press_and_return:
-        report["press_and_return"] = True
+        report.update(press_and_return=True, returns_per_button=True)
     print("EXPORTING", json.dumps(report), flush=True)
 
     import tensorflow_datasets as tfds
@@ -199,7 +221,7 @@ def main():
             yield encode_episode(builder, path, 2, n, press_and_return=args.press_and_return)
 
     builder = CustomFinetuning(source=args.single_dir, image_size=224, data_dir=str(args.data_root),
-                               episode_generator=generate)
+                               episode_generator=generate, include_return_indices=args.press_and_return)
     if Path(builder.data_dir).exists():
         raise FileExistsError(builder.data_dir)
     builder.download_and_prepare()

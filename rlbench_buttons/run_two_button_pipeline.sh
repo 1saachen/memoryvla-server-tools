@@ -26,6 +26,9 @@ eval_test="$work/data/center50/test"
 old_checkpoints="$work/runs/$(basename -- "$old")/checkpoints"
 two_dir="$out/two"
 task_args=()
+if [[ "${BUTTONS_PRESS_AND_RETURN:-0}" == 1 ]]; then
+    task_args=(--press-and-return)
+fi
 if [[ -n "${BUTTONS_PRESS_AND_RETURN_FROM:-}" ]]; then
     if [[ -n "$pilot" ]]; then
         printf 'Use either existing two-button demonstrations or a collection pilot.\n' >&2
@@ -87,7 +90,7 @@ wait_for_gpus() {
     done
 }
 
-if (( ${#task_args[@]} == 0 )); then
+if [[ -z "${BUTTONS_PRESS_AND_RETURN_FROM:-}" ]]; then
     stage='five-layout pilot'
     if [[ -n "$pilot" ]]; then
         pilot=$(realpath -- "$pilot")
@@ -105,7 +108,7 @@ if (( ${#task_args[@]} == 0 )); then
     else
         printf 'Running pilot on the first five closed-gripper layouts.\n'
         bash "$old/sim.sh" "$out/runtime/collect_two_button_pilot.py" "$single" "$out/two/pilot" \
-            --layouts 5 --resume 2>&1 | tee "$out/pilot.log"
+            --layouts 5 --resume "${task_args[@]}" 2>&1 | tee "$out/pilot.log"
     fi
     pilot_episodes=("$out/two/pilot"/pair*_episode*.npz)
     test "${#pilot_episodes[@]}" = 30
@@ -121,7 +124,7 @@ if (( ${#task_args[@]} == 0 )); then
         if (( start + count > layouts )); then count=$((layouts - start)); fi
         (
             bash "$old/sim.sh" "$out/runtime/collect_two_button_pilot.py" "$single" "$out/two/shard-$shard" \
-                --start "$start" --layouts "$count" --resume --allow-skips 2>&1 \
+                --start "$start" --layouts "$count" --resume --allow-skips "${task_args[@]}" 2>&1 \
                 | tee "$out/workers/shard-$shard.log" \
                 | awk -v shard="$shard" '/^(VERIFIED|SKIPPED|PASS|DONE)/ {print "shard " shard " " $0; fflush()}'
         ) &
@@ -146,7 +149,7 @@ if [[ ! -s "$rlds/mixture.json" ]]; then
         >"$out/export.log" 2>&1
 fi
 test -s "$rlds/custom_finetuning/1.0.0/dataset_info.json"
-if ! "$model_python" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("press_and_return", False) != (sys.argv[2] == "--press-and-return"))' \
+if ! "$model_python" -c 'import json,sys; m=json.load(open(sys.argv[1])); sys.exit(m.get("press_and_return", False) != (sys.argv[2] == "--press-and-return") or (m.get("press_and_return") and not m.get("returns_per_button")))' \
     "$rlds/mixture.json" "${task_args[0]:-}"; then
     printf 'Existing dataset has a different task mode: %s\n' "$rlds" >&2
     exit 1
