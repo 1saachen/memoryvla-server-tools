@@ -11,10 +11,10 @@ import subprocess
 
 if __package__:
     from .eval_buttons import CFG_SCALE, COLORS, DDIM_STEPS, ORDERS, POLICY_SEED, read_policy, request_actions
-    from .instructions import press_and_lift_instruction
+    from .instructions import press_and_return_instruction
 else:
     from eval_buttons import CFG_SCALE, COLORS, DDIM_STEPS, ORDERS, POLICY_SEED, read_policy, request_actions
-    from instructions import press_and_lift_instruction
+    from instructions import press_and_return_instruction
 
 
 def classify_presses(target, events):
@@ -26,7 +26,7 @@ def classify_presses(target, events):
     return first_ok, complete
 
 
-def lifted_after_first(events, home_tick):
+def returned_after_first(events, home_tick):
     return bool(events and home_tick is not None and events[0][0] < home_tick
                 and (len(events) == 1 or home_tick < events[1][0]))
 
@@ -38,11 +38,11 @@ def summarize_cases(rows, two_button):
     result = dict(episodes=count, first_correct=first, first_correct_pct=100 * first / count,
                   successes=success, success_rate_pct=100 * success / count,
                   end_reasons=dict(Counter(row["end_reason"] for row in rows)))
-    lift_mode = "lift_after_first" in rows[0]
-    press_complete = sum(row["press_sequence_correct"] for row in rows) if lift_mode else success
-    if lift_mode:
+    return_mode = "return_after_first" in rows[0]
+    press_complete = sum(row["press_sequence_correct"] for row in rows) if return_mode else success
+    if return_mode:
         result.update(press_sequence_correct=press_complete,
-                      lift_after_correct_first=sum(row["first_correct"] and row["lift_after_first"] for row in rows))
+                      return_after_correct_first=sum(row["first_correct"] and row["return_after_first"] for row in rows))
     if two_button:
         by_layout = defaultdict(list)
         for row in rows:
@@ -111,7 +111,7 @@ def evaluate(args):
             raise FileNotFoundError(path)
     args.output.mkdir(parents=True, exist_ok=False)
     rows = defaultdict(list)
-    limits = dict(single=300 if args.press_and_lift else 180, two=400)
+    limits = dict(single=300 if args.press_and_return else 180, two=400)
     with open_worker(args) as policy, (args.output / "episodes.jsonl").open("x", encoding="utf-8") as stream:
         env = make_environment(224)
         env.launch()
@@ -146,7 +146,7 @@ def evaluate(args):
                         raise RuntimeError(f"{path}: unmatched starting state: {rgb_gap=}, {xyz_gap=}")
                     gripper_open_fraction = opening(env_task)
                     parts = [f"the {COLORS[color]} button" for color in target]
-                    instruction = (press_and_lift_instruction(target) if args.press_and_lift
+                    instruction = (press_and_return_instruction(target) if args.press_and_return
                                    else "Press " + ", then ".join(parts) + ".")
                     error, end_reason = None, "action_limit"
                     for step in range(1, limits[kind] + 1):
@@ -164,27 +164,27 @@ def evaluate(args):
                             end_reason = "wrong_press"
                             break
                         if len(events) == len(target):
-                            if not args.press_and_lift or lifted_after_first(events, task.home_ticks.get(1)):
+                            if not args.press_and_return or returned_after_first(events, task.home_ticks.get(1)):
                                 end_reason = "success"
                                 break
                             if kind == "two":
-                                end_reason = "lift_missing"
+                                end_reason = "return_missing"
                                 break
                         if done:
                             end_reason = "environment_terminated"
                             break
                     first, complete = classify_presses(target, task.events)
                     home = task.home_ticks.get(1)
-                    lifted = lifted_after_first(task.events, home)
-                    returned_home = len(task.events) >= 2 and lifted
+                    returned = returned_after_first(task.events, home)
+                    returned_home = len(task.events) >= 2 and returned
                     row = dict(task=kind, fixture=path.stem, target=target, instruction=instruction,
                                layout_seed=layout_seed, policy_seed=policy_seed, steps=step, first_correct=first,
                                success=complete and end_reason == "success", press_events=task.events,
                                returned_home=returned_home, home_after_first_tick=home, end_reason=end_reason,
                                error=error, initial_rgb_mae=rgb_gap, initial_xyz_gap_mm=xyz_gap,
                                initial_open_fraction=gripper_open_fraction)
-                    if args.press_and_lift:
-                        row.update(lift_after_first=lifted, press_sequence_correct=complete)
+                    if args.press_and_return:
+                        row.update(return_after_first=returned, press_sequence_correct=complete)
                     print(json.dumps(row), file=stream, flush=True)
                     print(f"{kind} {path.stem} {target}: {end_reason}, first_correct={first}", flush=True)
                     rows[kind].append(row)
@@ -196,8 +196,8 @@ def evaluate(args):
                   max_actions=limits,
                   press_threshold_mm=3.0, single=summarize_cases(rows["single"], False),
                   two=summarize_cases(rows["two"], True))
-    if args.press_and_lift:
-        report["press_and_lift"] = True
+    if args.press_and_return:
+        report["press_and_return"] = True
     temporary = args.output / "summary.json.tmp"
     temporary.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     temporary.replace(args.output / "summary.json")
@@ -209,8 +209,8 @@ def main():
     for key in ("test-dir", "output", "checkpoint", "model-python", "model-repo"):
         parser.add_argument(f"--{key}", required=True, type=Path)
     parser.add_argument("--model-gpu", required=True)
-    parser.add_argument("--press-and-lift", action="store_true",
-                        help="Use lift prompts and require a return to the starting pose after the first press")
+    parser.add_argument("--press-and-return", action="store_true",
+                        help="Use return prompts and require a return to the starting pose after the first press")
     evaluate(parser.parse_args())
 
 

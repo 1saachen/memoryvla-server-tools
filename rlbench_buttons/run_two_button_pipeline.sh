@@ -26,14 +26,14 @@ eval_test="$work/data/center50/test"
 old_checkpoints="$work/runs/$(basename -- "$old")/checkpoints"
 two_dir="$out/two"
 task_args=()
-if [[ -n "${BUTTONS_PRESS_AND_LIFT_FROM:-}" ]]; then
+if [[ -n "${BUTTONS_PRESS_AND_RETURN_FROM:-}" ]]; then
     if [[ -n "$pilot" ]]; then
         printf 'Use either existing two-button demonstrations or a collection pilot.\n' >&2
         exit 2
     fi
-    two_dir=$(realpath -- "$BUTTONS_PRESS_AND_LIFT_FROM")
+    two_dir=$(realpath -- "$BUTTONS_PRESS_AND_RETURN_FROM")
     test -d "$two_dir"
-    task_args=(--press-and-lift)
+    task_args=(--press-and-return)
 fi
 
 if [[ ! "$layouts" =~ ^[1-9][0-9]{0,2}$ || ! "$workers" =~ ^[1-9][0-9]?$ ||
@@ -146,7 +146,7 @@ if [[ ! -s "$rlds/mixture.json" ]]; then
         >"$out/export.log" 2>&1
 fi
 test -s "$rlds/custom_finetuning/1.0.0/dataset_info.json"
-if ! "$model_python" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("press_and_lift", False) != (sys.argv[2] == "--press-and-lift"))' \
+if ! "$model_python" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("press_and_return", False) != (sys.argv[2] == "--press-and-return"))' \
     "$rlds/mixture.json" "${task_args[0]:-}"; then
     printf 'Existing dataset has a different task mode: %s\n' "$rlds" >&2
     exit 1

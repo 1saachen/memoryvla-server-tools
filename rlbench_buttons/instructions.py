@@ -8,9 +8,9 @@ def paper_instruction(order):
     return f"Push the {first}, {second}, and {third} buttons in sequence"
 
 
-def press_and_lift_instruction(order):
+def press_and_return_instruction(order):
     first = COLORS[order[0]]
     if len(order) == 1:
-        return f"Press the {first} button, then lift the gripper."
+        return f"Press the {first} button, then return to the starting position."
     second = COLORS[order[1]]
-    return f"Press the {first} button, lift the gripper, then press the {second} button."
+    return f"Press the {first} button, return to the starting position, then press the {second} button."

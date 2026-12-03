@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from rlbench_buttons.eval_closed_sequences import classify_presses, lifted_after_first, summarize_cases
+from rlbench_buttons.eval_closed_sequences import classify_presses, returned_after_first, summarize_cases
 from rlbench_buttons.export_closed_sequences import encode_episode, select_singles
 
 
@@ -47,7 +47,7 @@ class TwoButtonPipelineTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "closed-gripper"):
                 encode_episode(builder, path, 2, 16)
 
-    def test_lift_modes_export_contiguous_observations_with_matching_instructions(self):
+    def test_return_modes_export_contiguous_observations_with_matching_instructions(self):
         frames = dict(
             action=np.zeros((48, 7), np.float32), image=np.zeros((49, 224, 224, 3), np.uint8),
             pose=np.zeros((49, 7), np.float32), gripper_closed=np.ones((49, 1), np.float32),
@@ -55,24 +55,31 @@ class TwoButtonPipelineTest(unittest.TestCase):
             order=[0, 1], press_events=[[22, 0], [95, 1]], terminal_displacement_mm=[0, 4, 0],
             home_indices=[0, 29], press_indices=[11, 48], instruction="Press the blue button, then the green button.",
         )
-        frames["pose"][:, 0] = np.arange(49)
+        frames["pose"][:, 6] = 1
+        frames["pose"][11:29, 2] = -0.4
+        frames["pose"][29:36, 2] = [-0.011, -0.006, -0.003, -0.001, -0.002, -0.004, -0.008]
+        frames["pose"][36:, 2] = -0.4
         builder = SimpleNamespace(_encode=lambda key, frames, pose, closed, actions, prompt:
-                                  (len(frames), pose[-1, 0], len(actions), prompt))
+                                  (len(frames), len(actions), prompt))
         with TemporaryDirectory() as temp:
             path = Path(temp) / "pair0_episode00000.npz"
             np.savez(path, **frames)
-            self.assertEqual(encode_episode(builder, path, 2, 48, press_and_lift=True),
-                             ("buttons2_pair0_episode00000", (49, 48, 48,
-                              "Press the blue button, lift the gripper, then press the green button.")))
-            self.assertEqual(encode_episode(builder, path, 2, 48, press_and_lift=True, lift_prefix=True),
-                             ("buttons1_pair0_episode00000", (30, 29, 29,
-                              "Press the blue button, then lift the gripper.")))
+            self.assertEqual(encode_episode(builder, path, 2, 48, press_and_return=True),
+                             ("buttons2_pair0_episode00000", (49, 48,
+                              "Press the blue button, return to the starting position, then press the green button.")))
+            self.assertEqual(encode_episode(builder, path, 2, 48, press_and_return=True, return_prefix=True),
+                             ("buttons1_pair0_episode00000", (33, 32,
+                              "Press the blue button, then return to the starting position.")))
+            frames["pose"][29:36, 2] = -0.05
+            np.savez(path, **frames)
+            with self.assertRaisesRegex(ValueError, "starting position"):
+                encode_episode(builder, path, 2, 48, press_and_return=True, return_prefix=True)
 
-    def test_lift_must_be_after_first_press_and_before_second(self):
-        self.assertTrue(lifted_after_first([(10, 0)], 11))
-        self.assertTrue(lifted_after_first([(10, 0), (26, 1)], 25))
-        self.assertFalse(lifted_after_first([(10, 0), (26, 1)], 26))
-        self.assertFalse(lifted_after_first([(10, 0)], None))
+    def test_return_must_be_after_first_press_and_before_second(self):
+        self.assertTrue(returned_after_first([(10, 0)], 11))
+        self.assertTrue(returned_after_first([(10, 0), (26, 1)], 25))
+        self.assertFalse(returned_after_first([(10, 0), (26, 1)], 26))
+        self.assertFalse(returned_after_first([(10, 0)], None))
 
     def test_reports_conditional_second_and_matched_second_pairs(self):
         rows = [
