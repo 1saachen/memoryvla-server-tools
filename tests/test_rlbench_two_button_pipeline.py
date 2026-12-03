@@ -97,6 +97,26 @@ class TwoButtonPipelineTest(unittest.TestCase):
         self.assertFalse(returned_after_second([(10, 0), (26, 1)], 26))
         self.assertTrue(returned_after_second([(10, 0), (26, 1)], 27))
 
+    def test_exports_a_standalone_single_return_as_one_complete_stage(self):
+        pose = np.zeros((33, 7), dtype=np.float32)
+        pose[:, 6] = 1
+        pose[10:32, 2] = -0.4
+        prompt = "Press the green button, then return to the starting position."
+        frames = dict(action=np.zeros((32, 7), np.float32), image=np.zeros((33, 224, 224, 3), np.uint8),
+                      pose=pose, gripper_closed=np.ones((33, 1)), gripper_open_fraction=np.zeros(33),
+                      sim_ticks=np.arange(33), order=[1], press_events=[[10, 1]], press_indices=[10],
+                      home_indices=[0, 32], terminal_displacement_mm=[0, 0, 0], instruction=prompt)
+        builder = SimpleNamespace(_encode=lambda key, frames, pose, closed, actions, prompt:
+                                  dict(lengths=(len(frames), len(actions)), prompt=prompt, episode_metadata={}))
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "replay_order2_episode00000.npz"
+            np.savez(path, **frames)
+            key, episode = encode_episode(builder, path, 1, 32, press_and_return=True)
+            self.assertEqual(key, "buttons1_replay_order2_episode00000")
+            self.assertEqual(episode["lengths"], (33, 32))
+            self.assertEqual(episode["prompt"], prompt)
+            self.assertEqual(episode["episode_metadata"]["return_indices"].tolist(), [32])
+
     def test_reports_conditional_second_and_matched_second_pairs(self):
         rows = [
             dict(layout_seed=10, target=target, first_correct=first, success=full,

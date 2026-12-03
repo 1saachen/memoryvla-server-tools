@@ -121,6 +121,29 @@ def inventory(single_dir, two_dir, expected_layouts, *, press_and_return=False):
     return selected, twos, sorted(set(range(expected_layouts)) - set(used_layouts))
 
 
+def inventory_extra_singles(root, single_dir, dual_episodes):
+    seeds = set()
+    for path, _ in dual_episodes:
+        with np.load(path, allow_pickle=False) as demo:
+            seeds.add(int(demo["seed"]))
+    extras = []
+    colors = defaultdict(int)
+    for path in sorted(root.glob("*/*.npz")):
+        with np.load(path, allow_pickle=False) as demo, np.load(single_dir / path.name, allow_pickle=False) as source:
+            seed = int(demo["seed"])
+            order = tuple(demo["order"])
+            if (seed in seeds or seed != int(source["seed"]) or order != tuple(source["order"])
+                    or len(order) != 1 or order[0] not in range(3)
+                    or not np.allclose(demo["layout"], source["layout"], atol=1e-4, rtol=0)):
+                raise ValueError(f"{path}: duplicate seed or mismatched single-button source")
+            seeds.add(seed)
+            colors[order[0]] += 1
+            extras.append((path, len(demo["action"])))
+    if len(colors) != 3 or len(set(colors.values())) != 1:
+        raise ValueError(f"Expected extra single-button returns balanced across all three colors, got {dict(colors)}")
+    return extras
+
+
 def encode_episode(builder, path, kind, expected_actions, *, press_and_return=False, return_prefix=False):
     with np.load(path, allow_pickle=False) as d:
         action, image, pose, closed, opening = (
@@ -149,7 +172,7 @@ def encode_episode(builder, path, kind, expected_actions, *, press_and_return=Fa
             raise ValueError(f"{path}: instruction does not match recorded press sequence")
         if press_and_return:
             homes = d["home_indices"]
-            if kind != 2 or homes.shape != (3,) or homes[-1] != size or not np.all(displacement <= 1.0):
+            if homes.shape != (kind + 1,) or homes[-1] != size or not np.all(displacement <= 1.0):
                 raise ValueError(f"{path}: expected both buttons released at the final return")
         elif not ticks[-2] < events[-1, 0] <= ticks[-1] or not displacement[order[-1]] >= 3.0:
             raise ValueError(f"{path}: incorrect terminal press")
@@ -164,13 +187,18 @@ def encode_episode(builder, path, kind, expected_actions, *, press_and_return=Fa
                                                           final_return=press_and_return)
             if not np.array_equal(d["press_indices"], [first, second]) or home != press_home:
                 raise ValueError(f"{path}: mismatched press or return-home index")
-        if press_and_return:
+        if press_and_return and kind == 2:
             stop = return_frame(path, pose, first, home, second)
             if stop < 16:
                 raise ValueError(f"{path}: press-and-return prefix is shorter than the action window")
             return_frame(path, pose, second, size, size + 1)
+        elif press_and_return:
+            press = int(np.searchsorted(ticks, events[0, 0]))
+            if not np.array_equal(d["press_indices"], [press]):
+                raise ValueError(f"{path}: mismatched press frame")
+            stop = return_frame(path, pose, press, size, size + 1)
         if return_prefix:
-            if not press_and_return:
+            if kind != 2 or not press_and_return:
                 raise ValueError(f"{path}: invalid source for a press-and-return prefix")
             kind, order = 1, order[:1]
             action = action[:stop]
@@ -179,7 +207,7 @@ def encode_episode(builder, path, kind, expected_actions, *, press_and_return=Fa
         key = f"buttons{kind}_{path.stem}"
         episode = builder._encode(key, image, pose, closed, action, instruction)
         if press_and_return:
-            episode["episode_metadata"]["return_indices"] = np.asarray([stop] if return_prefix else [stop, size],
+            episode["episode_metadata"]["return_indices"] = np.asarray([stop] if kind == 1 else [stop, size],
                                                                        dtype=np.int32)
         return key, episode
 
@@ -192,19 +220,25 @@ def main():
     parser.add_argument("--layouts", type=int, required=True)
     parser.add_argument("--press-and-return", action="store_true",
                         help="Use one press-and-return prefix per first color and layout, with explicit return prompts")
+    parser.add_argument("--extra-single-returns", type=Path)
     args = parser.parse_args()
+    if args.extra_single_returns is not None and not args.press_and_return:
+        parser.error("--extra-single-returns requires --press-and-return")
     singles, twos, skipped = inventory(args.single_dir, args.two_dir, args.layouts,
                                        press_and_return=args.press_and_return)
     if args.press_and_return and skipped:
         raise ValueError(f"Missing complete double-button demonstrations for layouts: {skipped}")
-    count = len(singles) + len(twos)
-    single_frames = sum(row[-1] for row in singles)
+    extras = [] if args.extra_single_returns is None else inventory_extra_singles(
+        args.extra_single_returns, args.single_dir, twos)
+    single_count = len(singles) + len(extras)
+    count = single_count + len(twos)
+    single_frames = sum(row[-1] for row in singles) + sum(n for _, n in extras)
     two_frames = sum(n for _, n in twos)
-    report = dict(single_episodes=len(singles), two_episodes=len(twos), used_layouts=len(twos) // 6,
+    report = dict(single_episodes=single_count, two_episodes=len(twos), used_layouts=len(twos) // 6,
                   skipped_layout_indices=skipped, single_action_frames=single_frames, two_action_frames=two_frames,
                   single_action_fraction=single_frames / (single_frames + two_frames))
     if args.press_and_return:
-        report.update(press_and_return=True, returns_per_button=True)
+        report.update(press_and_return=True, returns_per_button=True, extra_single_episodes=len(extras))
     print("EXPORTING", json.dumps(report), flush=True)
 
     import tensorflow_datasets as tfds
@@ -217,6 +251,8 @@ def main():
         else:
             for path, n in singles:
                 yield encode_episode(builder, path, 1, n)
+        for path, n in extras:
+            yield encode_episode(builder, path, 1, n, press_and_return=True)
         for path, n in twos:
             yield encode_episode(builder, path, 2, n, press_and_return=args.press_and_return)
 

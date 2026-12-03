@@ -29,6 +29,18 @@ task_args=()
 if [[ "${BUTTONS_PRESS_AND_RETURN:-0}" == 1 ]]; then
     task_args=(--press-and-return)
 fi
+extra_single_per_order=0
+extra_single_args=()
+if (( ${#task_args[@]} )); then
+    extra_single_per_order=${BUTTONS_SINGLE_RETURNS_PER_ORDER:-200}
+    if [[ ! "$extra_single_per_order" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( extra_single_per_order > 300 )); then
+        printf 'BUTTONS_SINGLE_RETURNS_PER_ORDER must be between 0 and 300.\n' >&2
+        exit 2
+    fi
+    if (( extra_single_per_order )); then
+        extra_single_args=(--extra-single-returns "$out/single-returns")
+    fi
+fi
 if [[ -n "${BUTTONS_PRESS_AND_RETURN_FROM:-}" ]]; then
     if [[ -n "$pilot" ]]; then
         printf 'Use either existing two-button demonstrations or a collection pilot.\n' >&2
@@ -140,18 +152,53 @@ else
     printf 'Reusing recorded two-button demonstrations from %s.\n' "$two_dir"
 fi
 
+stage='extra single-button collection'
+if (( extra_single_per_order )) && [[ ! -s "$rlds/mixture.json" ]]; then
+    printf 'Recording %s independent single-button returns.\n' "$((6 * extra_single_per_order))"
+    pids=()
+    stride=$(((extra_single_per_order + workers - 1) / workers))
+    for ((shard=0; shard<workers; shard++)); do
+        start=$((shard * stride))
+        (( start < extra_single_per_order )) || break
+        count=$stride
+        if (( start + count > extra_single_per_order )); then count=$((extra_single_per_order - start)); fi
+        bash "$old/sim.sh" "$out/runtime/collect_two_button_pilot.py" "$single" "$out/single-returns/shard-$shard" \
+            --single-returns --start "$start" --layouts "$count" --resume \
+            >"$out/workers/single-shard-$shard.log" 2>&1 &
+        pids+=("$!")
+    done
+    fail=0
+    for pid in "${pids[@]}"; do
+        if ! wait "$pid"; then fail=1; fi
+    done
+    if (( fail )); then exit 1; fi
+    supplemental=("$out/single-returns"/*/*.npz)
+    test "${#supplemental[@]}" -eq "$((6 * extra_single_per_order))"
+fi
+
 stage='RLDS export'
 if [[ ! -s "$rlds/mixture.json" ]]; then
     printf 'Auditing and exporting closed-gripper single- and two-button episodes.\n'
     CUDA_VISIBLE_DEVICES='' TF_NUM_INTEROP_THREADS=3 TF_NUM_INTRAOP_THREADS=8 \
         "$model_python" -u "$tools/export_closed_sequences.py" "$single" "$two_dir" "$rlds" \
-        --layouts "$layouts" "${task_args[@]}" \
+        --layouts "$layouts" "${task_args[@]}" "${extra_single_args[@]}" \
         >"$out/export.log" 2>&1
 fi
 test -s "$rlds/custom_finetuning/1.0.0/dataset_info.json"
-if ! "$model_python" -c 'import json,sys; m=json.load(open(sys.argv[1])); sys.exit(m.get("press_and_return", False) != (sys.argv[2] == "--press-and-return") or (m.get("press_and_return") and not m.get("returns_per_button")))' \
-    "$rlds/mixture.json" "${task_args[0]:-}"; then
-    printf 'Existing dataset has a different task mode: %s\n' "$rlds" >&2
+if ! "$model_python" - "$rlds/mixture.json" "${task_args[0]:-}" "$((6 * extra_single_per_order))" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as stream:
+    mixture = json.load(stream)
+return_mode = sys.argv[2] == "--press-and-return"
+matches_mode = mixture.get("press_and_return", False) == return_mode
+matches_returns = not return_mode or mixture.get("returns_per_button", False)
+matches_count = mixture.get("extra_single_episodes", 0) == int(sys.argv[3])
+sys.exit(not (matches_mode and matches_returns and matches_count))
+PY
+then
+    printf 'Existing dataset has a different task mode or single-button count: %s\n' "$rlds" >&2
     exit 1
 fi
 cat "$rlds/mixture.json"
