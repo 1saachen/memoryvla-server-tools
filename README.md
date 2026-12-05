@@ -4,6 +4,7 @@
 
 ## 实验入口
 
+- [MemoryVLA 项目交接](MEMORYVLA_HANDOFF.md)汇总按钮评测结果、权重与日志位置和后续实验。
 - [RLBench 三色按钮](rlbench_buttons/README.md)覆盖示范采集、RLDS 数据导出和 MemoryVLA 微调。
 - [RoboMME 与 MemoryVLA](#对照方式)覆盖已有训练环境的测速、正式训练和评估。
 
